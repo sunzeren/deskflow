@@ -167,6 +167,8 @@ elseif(UNIX)
       list(APPEND PLATFORM_SOURCES
         PortalInputCapture.cpp
         PortalInputCapture.h
+        PortalReconnect.cpp
+        PortalReconnect.h
         PortalRemoteDesktop.cpp
         PortalRemoteDesktop.h
       )

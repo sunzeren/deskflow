@@ -1,6 +1,6 @@
 /*
  * Deskflow -- mouse and keyboard sharing utility
- * SPDX-FileCopyrightText: (C) 2024 - 2025 Deskflow Developers
+ * SPDX-FileCopyrightText: (C) 2024 - 2026 Deskflow Developers
  * SPDX-FileCopyrightText: (C) 2024, 2026 Synergy App Ltd
  * SPDX-FileCopyrightText: (C) 2022 Red Hat, Inc.
  * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
@@ -46,45 +46,37 @@ PortalRemoteDesktop::~PortalRemoteDesktop()
     m_glibMainLoop = nullptr;
   }
 
-  if (m_sessionSignalId)
-    g_signal_handler_disconnect(m_session, m_sessionSignalId);
-  if (m_selectionTransferSignalId)
-    g_signal_handler_disconnect(m_session, m_selectionTransferSignalId);
-  if (m_selectionOwnerChangedSignalId)
-    g_signal_handler_disconnect(m_session, m_selectionOwnerChangedSignalId);
-  if (m_session)
-    g_object_unref(m_session);
+  m_reconnect.cancel();
+  clearSession();
   g_object_unref(m_portal);
 
   free(m_sessionRestoreToken);
 }
 
-gboolean PortalRemoteDesktop::timeoutHandler() const
+void PortalRemoteDesktop::reconnect(unsigned int delayMs)
 {
-  return true; // keep re-triggering
+  m_reconnect.schedule(
+      [](gpointer data) { return static_cast<PortalRemoteDesktop *>(data)->initSession(); }, this, delayMs
+  );
 }
 
-void PortalRemoteDesktop::reconnect(unsigned int timeout)
+void PortalRemoteDesktop::clearSession()
 {
-  auto initCallback = [](gpointer data) { return static_cast<PortalRemoteDesktop *>(data)->initSession(); };
-
-  if (timeout > 0)
-    g_timeout_add(timeout, initCallback, this);
-  else
-    g_idle_add(initCallback, this);
+  if (m_session) {
+    g_signal_handlers_disconnect_by_data(m_session, this);
+    g_clear_object(&m_session);
+  }
 }
 
 void PortalRemoteDesktop::handleSessionClosed(XdpSession *session)
 {
+  if (session != m_session)
+    return;
+
   LOG_ERR("portal remote desktop session was closed, reconnecting");
-  g_signal_handler_disconnect(session, m_sessionSignalId);
-  m_sessionSignalId = 0;
+  clearSession();
   m_events->addEvent(Event(EventTypes::EISessionClosed, m_computer->getEventTarget()));
-
-  // gcc warning "Suspicious usage of 'sizeof(A*)'" can be ignored
-  g_clear_object(&m_session);
-
-  reconnect(1000);
+  reconnect(m_reconnect.nextDelayMs());
 }
 
 void PortalRemoteDesktop::handleSessionStarted(GObject *object, GAsyncResult *res)
@@ -109,19 +101,7 @@ void PortalRemoteDesktop::handleSessionStarted(GObject *object, GAsyncResult *re
       Settings::setValue(Settings::Client::XdpClipboardRetried, true);
       free(m_sessionRestoreToken);
       m_sessionRestoreToken = nullptr;
-      if (m_selectionTransferSignalId) {
-        g_signal_handler_disconnect(session, m_selectionTransferSignalId);
-        m_selectionTransferSignalId = 0;
-      }
-      if (m_selectionOwnerChangedSignalId) {
-        g_signal_handler_disconnect(session, m_selectionOwnerChangedSignalId);
-        m_selectionOwnerChangedSignalId = 0;
-      }
-      if (m_sessionSignalId) {
-        g_signal_handler_disconnect(session, m_sessionSignalId);
-        m_sessionSignalId = 0;
-      }
-      g_clear_object(&m_session);
+      clearSession();
       reconnect(0);
       return;
     }
@@ -164,24 +144,23 @@ void PortalRemoteDesktop::handleInitSession(GObject *object, GAsyncResult *res)
       g_main_loop_quit(m_glibMainLoop);
       m_events->addEvent(Event(EventTypes::Quit));
     } else {
-      this->reconnect(1000);
+      reconnect(m_reconnect.nextDelayMs());
     }
     return;
   }
 
+  m_reconnect.reset();
   m_session = session;
   ++m_sessionIteration;
 
   // FIXME: the lambda trick doesn't work here for unknown reasons, we need
   // the static function
-  m_sessionSignalId = g_signal_connect(G_OBJECT(session), "closed", G_CALLBACK(handleSessionClosedCallback), this);
+  g_signal_connect(G_OBJECT(session), "closed", G_CALLBACK(handleSessionClosedCallback), this);
 
 #ifdef HAVE_LIBPORTAL_CLIPBOARD
   xdp_session_request_clipboard(session);
-  m_selectionTransferSignalId =
-      g_signal_connect(G_OBJECT(session), "selection-transfer", G_CALLBACK(selectionTransferCallback), this);
-  m_selectionOwnerChangedSignalId =
-      g_signal_connect(G_OBJECT(session), "selection-owner-changed", G_CALLBACK(selectionOwnerChangedCallback), this);
+  g_signal_connect(G_OBJECT(session), "selection-transfer", G_CALLBACK(selectionTransferCallback), this);
+  g_signal_connect(G_OBJECT(session), "selection-owner-changed", G_CALLBACK(selectionOwnerChangedCallback), this);
 #endif
 
   LOG_DEBUG("portal remote desktop session starting");
@@ -198,6 +177,7 @@ void PortalRemoteDesktop::handleInitSession(GObject *object, GAsyncResult *res)
 
 gboolean PortalRemoteDesktop::initSession()
 {
+  m_reconnect.cancel();
   if (auto sessionToken = Settings::value(Settings::Client::XdpRestoreToken).toByteArray(); !sessionToken.isEmpty()) {
     free(m_sessionRestoreToken);
     m_sessionRestoreToken = strdup(sessionToken.data());
